@@ -1,0 +1,116 @@
+1. Objectives
+• To create separate threads in addition to the main application thread.
+• To use mutex for threads synchronization.
+In this lab, we illustrate multitasking and the use of synchronizing objects by the use of an
+application running a Stepper Motor task and a LCD Update task.
+2. Introduction
+Multitasking is a method by which multiple tasks, also known as process and threads share
+common processing resources such as a CPU. In the case of a computer with a single CPU, only
+one task is said to be running at any point in time, meaning that the CPU is actively executing
+instructions for that task. Multitasking solves the problem by scheduling which task may be the
+one running at any given time, and when another waiting task gets a turn. The act of reassigning
+a CPU from one task to another one is called a context switch. When context switches occur
+frequently enough the illusion of parallelism is achieved.
+Tasks can interact with each other directly with each other or through the shared resources.
+These interactions must be coordinated or synchronized. Event objects are typically used for
+synchronizing tasks processing rather than for controlling access to shared resources. It is a
+mechanism that lets a task go to sleep until, for example, some data is ready for it to process or a
+request is ready for it to service.
+When a program runs, the main application thread will be created. From the main
+application thread more threads can be created as necessary. To create additional threads, the
+following function can be used :
+#include <pthread.h>
+int main(int argc, char *argv[])
+{
+CM3DeviceInit();
+pthread_t thread1, thread2;
+int ptr1, ptr2;
+ET0104 Laboratory
+Page 2
+ptr2 = pthread_create(&thread1,NULL,thread_motor,NULL);
+ptr1 = pthread_create(&thread1,NULL,thread_LCD,NULL);
+}
+Subsequently the following functions will ensure each thread will complete before terminating :
+#include <pthread.h>
+int main(int argc, char *argv[])
+{
+CM3DeviceInit();
+pthread_t thread1, thread2;
+int ptr1, ptr2;
+ptr2 = pthread_create(&thread1,NULL,thread_motor,NULL);
+ptr1 = pthread_create(&thread1,NULL,thread_LCD,NULL);
+pthread_join(thread1,(void**)&ptr;
+pthread_join(thread2,(void**)&ptr;
+}
+Events can be synchronised with one another by using the following functions :
+Declarations :
+pthread_cond_t signalMotor = PTHREAD_COND_INITIALIZER;
+pthread_mutex_t lockMotor = PTHREAD_MUTEX_INITIALIZER;
+Lock motor thread and wait for signal from LCD thread :
+pthread_mutex_lock(&lockMotor);
+pthread_cond_wait(&signalMotor, &lockMotor);
+Send signal for motor to continue :
+pthread_cond_signal(&signalMotor);
+Unlock motor thread :
+pthread_mutex_unlock(&lockMotor);
+ET0104 Laboratory
+Page 3
+Other functions can be suspended while a specific function is running by using the following :
+Declaration :
+pthread_mutex_t buslock = PTHREAD_MUTEX_INITIALIZER;
+Suspend/Prioritise specific function :
+pthread_mutex_lock(&buslock);
+/* FUNCTION HERE; */
+pthread_mutex_unlock(&buslock);
+We will suspend CM3_outport() every time it is called to allow one function to access
+the output bus at a time. This will ensure the data output from the motor thread and LCD thread
+do not clash.
+3. Functions vs Threads
+To appreciate this program, it is good to recall that in a normal C program, the main program calls
+a function to execute a task. This function will perform its task, terminate and return to the main
+program which waits for it to complete.
+However, in a multithreading program, we begin a
+thread which executes concurrently with the main
+program. So there must be some way for the thread to
+inform the main program when it has finished. It is
+also time consuming to terminate a thread and start it
+again. So a thread, after completing its task, should
+enter a ready state awaiting an event so it is more
+responsive. Of course, the main program will also be
+in a ready state. We will illustrate this in the lab.
+Briefly, the stepper motor task performs 3 types of moves depending on the integer in
+cmd_count where it counts down sequentially after the thread is completed :
+ET0104 Laboratory
+Page 4
+void* thread_motor(void* value)
+{
+int j;
+int i;
+int steps = 50;
+int cmd_count = 3;
+while(1)
+{
+if (cmd_count == 3)
+{
+LED_func(cmd_count);
+motor_func(steps, CW, motor_fast);
+cmd_count --;
+}
+if (cmd_count == 2)
+{
+LED_func(cmd_count);
+motor_func(steps, CCW, motor_slower);
+cmd_count --;
+}
+if (cmd_count == 1)
+{
+LED_func(cmd_count);
+motor_func(steps, CW, motor_slowest);
+cmd_count = 3;
+}
+}
+}
+This task will execute, terminate and return to the main program where the motor task is called
+again, perhaps with different parameters.
+Meanwhile the LCD is updated with a display of left and right angle brackets. This task runs
+continuously and so it does not need to be synchronized.
