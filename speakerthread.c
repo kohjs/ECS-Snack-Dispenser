@@ -211,7 +211,7 @@ void ShowIdleScreen(void)
 
 	lcd_writecmd(0x01);
 	lcd_writecmd(0x80);
-	LCDprint("Idle Mode    ");
+	LCDprint("Idle Mode");
 	lcd_writecmd(0xC0);
 	LCDprint("Press any key...");
 
