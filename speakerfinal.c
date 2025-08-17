@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#include <signal.h>
 #include "library.h"
 
 #define LEDPort 0x32 /* LED port */
@@ -15,7 +16,14 @@
 #define SMPort 0x31	 // stepper motor port
 #define NumSteps 200
 #define PtableLen 4
-#define IDLE_TIMEOUT 8.0  // 8 seconds idle timeout
+#define IDLE_TIMEOUT 8.0 // 8 seconds idle timeout
+#define BACKGROUNDSOUND "/tmp/background.raw"
+#define IDLESOUND "/tmp/idle.raw"
+#define BTNSOUND "/tmp/button.raw"
+#define SELECTSOUND "/tmp/select.raw"
+#define ERRORSOUND "/tmp/error.raw"
+#define PAYMENTSOUND "/tmp/payment.raw"
+#define DISPENSESOUND "/tmp/dispense.raw"
 
 unsigned char Ptable[] = {0x01, 0x02, 0x04, 0x08};
 
@@ -28,14 +36,28 @@ void ManageStock(int item);
 void ConfirmPurchase(int item, int qty);
 void ShowIdleScreen(void);
 void killall_pqiv(void);
-void* keypadThread(void* arg);
+void *keypadThread(void *arg);
+void *backgroundSoundThread(void *arg);
+void *effectSoundThread(void *arg);
+void PlaySound(const char *filename);
+void PlayEffectSound(const char *filename);
+void StopBackgroundSound(void);
+void StartBackgroundSound(void);
 
 // Global variables for threading
 struct timespec lastInputTime;
 pthread_mutex_t keypadLock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t soundLock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t dacLock = PTHREAD_MUTEX_INITIALIZER;
 unsigned char last_char = 0xFF;
 volatile int idle_mode = 0;
 volatile int exit_program = 0;
+volatile int play_background = 1;
+volatile int effect_sound_playing = 0;
+
+// Sound queue for effects
+char effect_sound_queue[256];
+volatile int has_effect_sound = 0;
 
 const unsigned char ScanTable[12] =
 	{
@@ -78,29 +100,45 @@ int main(int argc, char *argv[])
 {
 	system("killall pqiv");
 	CM3DeviceInit();
+	CM3PortInit(5); // Initialize DAC port
 	initlcd();
-	
+
 	// Initialize idle timer
 	resetIdleTimer();
-	
-	// Create keypad monitoring thread
-	pthread_t keypad_thread;
-	if (pthread_create(&keypad_thread, NULL, keypadThread, NULL) != 0) {
+
+	// Create threads
+	pthread_t keypad_thread, background_sound_thread, effect_sound_thread;
+
+	if (pthread_create(&keypad_thread, NULL, keypadThread, NULL) != 0)
+	{
 		printf("Failed to create keypad thread\n");
 		return -1;
 	}
-	
+
+	if (pthread_create(&background_sound_thread, NULL, backgroundSoundThread, NULL) != 0)
+	{
+		printf("Failed to create background sound thread\n");
+		return -1;
+	}
+
+	if (pthread_create(&effect_sound_thread, NULL, effectSoundThread, NULL) != 0)
+	{
+		printf("Failed to create effect sound thread\n");
+		return -1;
+	}
+
 	ShowMenu();
 
 	while (!exit_program)
 	{
 		unsigned char key = getLastKey();
-		
+
 		if (key != 0xFF)
 		{
 			clearLastKey();
-			resetIdleTimer(); // Reset idle timer on any key press
-			
+			resetIdleTimer();		   // Reset idle timer on any key press
+			PlayEffectSound(BTNSOUND); // Play button sound on any key press
+
 			// LED display logic
 			unsigned char i = key;
 			if (i > 0x39)
@@ -112,11 +150,12 @@ int main(int argc, char *argv[])
 				i -= 0x30;
 			}
 			CM3_outport(LEDPort, Bin2LED[i]);
-			
+
 			// item selection 1-6
 			if (key >= '1' && key <= '6')
 			{
 				int item = key - '1';
+				PlayEffectSound(SELECTSOUND);
 				ShowSnackPage(item);
 			}
 			else if (key == '#')
@@ -129,6 +168,7 @@ int main(int argc, char *argv[])
 		if (!idle_mode && getElapsedTime() > IDLE_TIMEOUT)
 		{
 			idle_mode = 1;
+			PlayEffectSound(IDLESOUND);
 			ShowIdleScreen();
 			idle_mode = 0;
 			resetIdleTimer();
@@ -137,16 +177,112 @@ int main(int argc, char *argv[])
 
 		usleep(100000); // 100ms main loop
 	}
-	
+
 	// Cleanup
 	exit_program = 1;
+	play_background = 0;
 	pthread_join(keypad_thread, NULL);
+	pthread_join(background_sound_thread, NULL);
+	pthread_join(effect_sound_thread, NULL);
 	CM3DeviceDeInit();
 	return 0;
 }
 
+void *backgroundSoundThread(void *arg)
+{
+	FILE *ptr;
+	unsigned char buffer[1];
+	int fileend;
+
+	while (!exit_program && play_background)
+	{
+		// Only play background if no effect sound is playing
+		if (!effect_sound_playing)
+		{
+			pthread_mutex_lock(&dacLock);
+
+			ptr = fopen(BACKGROUNDSOUND, "rb");
+			if (ptr != NULL)
+			{
+				while ((fileend = fgetc(ptr)) != EOF && play_background && !effect_sound_playing && !exit_program)
+				{
+					fread(buffer, sizeof(buffer), 1, ptr);
+					CM3PortWrite(5, buffer[0]);
+					usleep(125); // Adjust timing for audio sample rate
+				}
+				fclose(ptr);
+			}
+
+			pthread_mutex_unlock(&dacLock);
+		}
+		usleep(1000); // Small delay to prevent CPU hogging
+	}
+	return NULL;
+}
+
+void *effectSoundThread(void *arg)
+{
+	FILE *ptr;
+	unsigned char buffer[1];
+	int fileend;
+
+	while (!exit_program)
+	{
+		pthread_mutex_lock(&soundLock);
+		if (has_effect_sound)
+		{
+			effect_sound_playing = 1;
+			char filename[256];
+			strcpy(filename, effect_sound_queue);
+			has_effect_sound = 0;
+			pthread_mutex_unlock(&soundLock);
+
+			pthread_mutex_lock(&dacLock);
+
+			ptr = fopen(filename, "rb");
+			if (ptr != NULL)
+			{
+				while ((fileend = fgetc(ptr)) != EOF && !exit_program)
+				{
+					fread(buffer, sizeof(buffer), 1, ptr);
+					CM3PortWrite(5, buffer[0]);
+					usleep(125); // Adjust timing for audio sample rate
+				}
+				fclose(ptr);
+			}
+
+			pthread_mutex_unlock(&dacLock);
+			effect_sound_playing = 0;
+		}
+		else
+		{
+			pthread_mutex_unlock(&soundLock);
+		}
+		usleep(10000); // 10ms check interval
+	}
+	return NULL;
+}
+
+void PlayEffectSound(const char *filename)
+{
+	pthread_mutex_lock(&soundLock);
+	strcpy(effect_sound_queue, filename);
+	has_effect_sound = 1;
+	pthread_mutex_unlock(&soundLock);
+}
+
+void StopBackgroundSound(void)
+{
+	play_background = 0;
+}
+
+void StartBackgroundSound(void)
+{
+	play_background = 1;
+}
+
 //----------- Background Keypad Thread ----------------
-void* keypadThread(void* arg)
+void *keypadThread(void *arg)
 {
 	while (!exit_program)
 	{
@@ -204,8 +340,7 @@ void ShowIdleScreen(void)
 	const char *slides[] = {
 		"/tmp/idle1.jpg",
 		"/tmp/idle2.jpg",
-		"/tmp/idle3.jpg"
-	};
+		"/tmp/idle3.jpg"};
 	int slideCount = 3;
 	int currentSlide = 0;
 
@@ -234,7 +369,8 @@ void ShowIdleScreen(void)
 
 			// Check for key press
 			pthread_mutex_lock(&keypadLock);
-			if (last_char != 0xFF) {
+			if (last_char != 0xFF)
+			{
 				pthread_mutex_unlock(&keypadLock);
 				killall_pqiv();
 				return; // Exit idle screen
@@ -399,10 +535,12 @@ void ShowSnackPage(int item)
 		{
 			clearLastKey();
 			resetIdleTimer(); // Reset timer on key press
+			PlayEffectSound(BTNSOUND);
 		}
-		
+
 		if (k == '0')
 		{
+			PlayEffectSound(SELECTSOUND);
 			// choose quantity here
 			lcd_writecmd(0x01);
 			lcd_writecmd(0x80);
@@ -417,24 +555,28 @@ void ShowSnackPage(int item)
 				{
 					clearLastKey();
 					resetIdleTimer(); // Reset timer on key press
+					PlayEffectSound(BTNSOUND);
 				}
-				
+
 				if (q >= '1' && q <= '9')
 				{
 					qty = q - '0';
 					if (qty > stock[item])
 					{
+						PlayEffectSound(ERRORSOUND);
 						lcd_writecmd(0x01);
 						LCDprint("No stock!");
 						usleep(2000000);
 						ShowMenu();
 						return;
 					}
+					PlayEffectSound(SELECTSOUND);
 					ConfirmPurchase(item, qty);
 					return;
 				}
 				else if (q == '0')
 				{
+					PlayEffectSound(SELECTSOUND);
 					ManageStock(item);
 					return;
 				}
@@ -453,6 +595,7 @@ void ShowSnackPage(int item)
 		}
 		else if (k == '*')
 		{
+			PlayEffectSound(SELECTSOUND);
 			ManageStock(item);
 			return;
 		} // hidden shortcut to manage stock
@@ -483,10 +626,12 @@ void ManageStock(int item)
 		{
 			clearLastKey();
 			resetIdleTimer(); // Reset timer on key press
+			PlayEffectSound(BTNSOUND);
 		}
-		
+
 		if (k == '*')
 		{
+			PlayEffectSound(SELECTSOUND);
 			stock[item] = 9;
 			refresh = 1;
 		}
@@ -525,10 +670,12 @@ void ConfirmPurchase(int item, int qty)
 		{
 			clearLastKey();
 			resetIdleTimer(); // Reset timer on key press
+			PlayEffectSound(BTNSOUND);
 		}
-		
+
 		if (k == '*') // Proceed to payment selection
 		{
+			PlayEffectSound(PAYMENTSOUND);
 			// Payment selection
 			system("DISPLAY=:0.0 pqiv -f /tmp/paymentselection.jpg &");
 			lcd_writecmd(0x01);
@@ -544,10 +691,24 @@ void ConfirmPurchase(int item, int qty)
 				{
 					clearLastKey();
 					resetIdleTimer(); // Reset timer on key press
+					PlayEffectSound(BTNSOUND);
 				}
-				
-				if (p == '1') // Card Payment
+
+				if (p == '1' || p == '2') // Card or QR Payment
 				{
+					PlayEffectSound(PAYMENTSOUND);
+
+					if (p == '2') // QR Payment
+					{
+						system("DISPLAY=:0.0 pqiv -f /tmp/qrcode.jpg &");
+						lcd_writecmd(0x01);
+						lcd_writecmd(0x80);
+						LCDprint("QR Code Shown");
+						lcd_writecmd(0xC0);
+						LCDprint("Please Scan");
+						usleep(5000000); // 5 seconds
+					}
+
 					system("DISPLAY=:0.0 pqiv -f /tmp/processing.gif &");
 					lcd_writecmd(0x01);
 					lcd_writecmd(0x80);
@@ -563,47 +724,7 @@ void ConfirmPurchase(int item, int qty)
 					usleep(1000000); // 1 second
 
 					// Deduct stock and dispense
-					system("DISPLAY=:0.0 pqiv -f /tmp/dispense.gif &");
-					stock[item] -= qty;
-					lcd_writecmd(0x01);
-					LCDprint("Dispensing...");
-					StartStepperMotor(accumulatedQty);
-					usleep(2000000);
-
-					system("DISPLAY=:0.0 pqiv -f /tmp/thankyou.jpg &");
-					usleep(2000000);
-
-					// Reset totals
-					accumulatedTotal = 0.0;
-					accumulatedQty = 0;
-					resetIdleTimer();
-					ShowMenu();
-					return;
-				}
-				else if (p == '2') // QR Payment
-				{
-					system("DISPLAY=:0.0 pqiv -f /tmp/qrcode.jpg &");
-					lcd_writecmd(0x01);
-					lcd_writecmd(0x80);
-					LCDprint("QR Code Shown");
-					lcd_writecmd(0xC0);
-					LCDprint("Please Scan");
-					usleep(5000000); // 5 seconds
-
-					system("DISPLAY=:0.0 pqiv -f /tmp/processing.gif &");
-					lcd_writecmd(0x80);
-					LCDprint("Processing");
-					lcd_writecmd(0xC0);
-					LCDprint("Payment...");
-					usleep(3000000); // 3 seconds
-
-					system("DISPLAY=:0.0 pqiv -f /tmp/complete.jpg &");
-					lcd_writecmd(0x01);
-					lcd_writecmd(0x80);
-					LCDprint("Payment OK");
-					usleep(1000000); // 1 second
-
-					// Deduct stock and dispense
+					PlayEffectSound(DISPENSESOUND);
 					system("DISPLAY=:0.0 pqiv -f /tmp/dispense.gif &");
 					stock[item] -= qty;
 					lcd_writecmd(0x01);
@@ -624,6 +745,7 @@ void ConfirmPurchase(int item, int qty)
 				}
 				else if (p == '#') // Cancel payment
 				{
+					PlayEffectSound(ERRORSOUND);
 					accumulatedTotal = 0.0;
 					accumulatedQty = 0;
 					ShowMenu();
@@ -634,11 +756,13 @@ void ConfirmPurchase(int item, int qty)
 		}
 		else if (k == '0') // Continue ordering
 		{
+			PlayEffectSound(SELECTSOUND);
 			ShowMenu();
 			return;
 		}
 		else if (k == '#') // Cancel transaction
 		{
+			PlayEffectSound(ERRORSOUND);
 			accumulatedTotal = 0.0;
 			accumulatedQty = 0;
 			ShowMenu();
@@ -646,9 +770,10 @@ void ConfirmPurchase(int item, int qty)
 		}
 		usleep(100000);
 	}
-	
+
 	// Handle idle timeout during purchase
-	if (idle_mode) {
+	if (idle_mode)
+	{
 		accumulatedTotal = 0.0;
 		accumulatedQty = 0;
 	}
