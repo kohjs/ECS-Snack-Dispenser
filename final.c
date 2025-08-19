@@ -28,23 +28,25 @@
 #define THANKYOUSOUND "/tmp/thankyou.raw"
 
 // State machine for navigation
-typedef enum {
-    STATE_MENU,
-    STATE_SNACK_PAGE,
-    STATE_QUANTITY_SELECT,
-    STATE_STOCK_MANAGE,
-    STATE_CONFIRM_PURCHASE,
-    STATE_PAYMENT_SELECT,
-    STATE_IDLE
+typedef enum
+{
+	STATE_MENU,
+	STATE_SNACK_PAGE,
+	STATE_QUANTITY_SELECT,
+	STATE_STOCK_MANAGE,
+	STATE_CONFIRM_PURCHASE,
+	STATE_PAYMENT_SELECT,
+	STATE_IDLE
 } AppState;
 
-typedef struct {
-    AppState currentState;
-    AppState previousState;
-    int selectedItem;
-    int selectedQty;
-    float accumulatedTotal;
-    int accumulatedQty;
+typedef struct
+{
+	AppState currentState;
+	AppState previousState;
+	int selectedItem;
+	int selectedQty;
+	float accumulatedTotal;
+	int accumulatedQty;
 } AppContext;
 
 unsigned char Ptable[] = {0x01, 0x02, 0x04, 0x08};
@@ -58,8 +60,8 @@ void ManageStock(int item);
 void ConfirmPurchase(int item, int qty);
 void ShowIdleScreen(void);
 void killall_pqiv(void);
-void ShowImage(const char* path);
-void LCDClearAndPrint(const char* line1, const char* line2);
+void ShowImage(const char *path);
+void LCDClearAndPrint(const char *line1, const char *line2);
 void *keypadThread(void *arg);
 void *backgroundSoundThread(void *arg);
 void *effectSoundThread(void *arg);
@@ -129,33 +131,54 @@ int stock[6] = {9, 9, 9, 9, 9, 9}; // initial stock set to 9
 int main(int argc, char *argv[])
 {
 	system("killall pqiv");
+
+	// Initialize hardware first
 	CM3DeviceInit();
 	CM3PortInit(5); // Initialize DAC port
-	initlcd();
+	usleep(100000); // Give hardware time to initialize
 
-	// Initialize idle timer
+	// Initialize LCD
+	initlcd();
+	usleep(100000); // Give LCD time to initialize
+
+	// Test LCD before proceeding
+	LCDClearAndPrint("System Init", "Please wait...");
+	usleep(1000000); // 1 second delay
+
+	// Initialize timers
 	resetIdleTimer();
 
-	// Create threads
+	// Clear any pending keypad data
+	pthread_mutex_lock(&keypadLock);
+	last_char = 0xFF;
+	pthread_mutex_unlock(&keypadLock);
+
+	// Create threads AFTER hardware initialization
 	pthread_t keypad_thread, background_sound_thread, effect_sound_thread;
 
 	if (pthread_create(&keypad_thread, NULL, keypadThread, NULL) != 0)
 	{
 		printf("Failed to create keypad thread\n");
+		LCDClearAndPrint("Thread Error", "Keypad failed");
 		return -1;
 	}
 
 	if (pthread_create(&background_sound_thread, NULL, backgroundSoundThread, NULL) != 0)
 	{
 		printf("Failed to create background sound thread\n");
+		LCDClearAndPrint("Thread Error", "Sound failed");
 		return -1;
 	}
 
 	if (pthread_create(&effect_sound_thread, NULL, effectSoundThread, NULL) != 0)
 	{
 		printf("Failed to create effect sound thread\n");
+		LCDClearAndPrint("Thread Error", "Effect failed");
 		return -1;
 	}
+
+	// Give threads time to start
+	usleep(500000); // 500ms
 
 	ShowMenu();
 
@@ -250,8 +273,8 @@ void *backgroundSoundThread(void *arg)
 			ptr = fopen(soundFile, "rb");
 			if (ptr != NULL)
 			{
-				while ((bytesRead = fread(buffer, 1, sizeof(buffer), ptr)) > 0 && 
-				       play_background && !effect_sound_playing && !exit_program)
+				while ((bytesRead = fread(buffer, 1, sizeof(buffer), ptr)) > 0 &&
+					   play_background && !effect_sound_playing && !exit_program)
 				{
 					for (size_t i = 0; i < bytesRead && play_background && !effect_sound_playing; i++)
 					{
@@ -345,7 +368,7 @@ void *keypadThread(void *arg)
 			pthread_mutex_unlock(&keypadLock);
 			resetIdleTimer();
 		}
-		usleep(50000); // 50ms keypad polling
+		usleep(100000); // 50ms keypad polling
 	}
 	return NULL;
 }
@@ -386,23 +409,23 @@ void killall_pqiv(void)
 }
 
 //----------- Helper Functions ----------------
-void ShowImage(const char* path)
+void ShowImage(const char *path)
 {
-	killall_pqiv();
 	char cmd[256];
 	snprintf(cmd, sizeof(cmd), "DISPLAY=:0.0 pqiv -f %s &", path);
 	system(cmd);
 }
 
-void LCDClearAndPrint(const char* line1, const char* line2)
+void LCDClearAndPrint(const char *line1, const char *line2)
 {
 	pthread_mutex_lock(&lcdLock);
 	lcd_writecmd(0x01);
 	lcd_writecmd(0x80);
-	LCDprint((char*)line1);
-	if (line2) {
+	LCDprint((char *)line1);
+	if (line2)
+	{
 		lcd_writecmd(0xC0);
-		LCDprint((char*)line2);
+		LCDprint((char *)line2);
 	}
 	pthread_mutex_unlock(&lcdLock);
 }
@@ -585,6 +608,7 @@ unsigned char ProcKey()
 //----------- Menu Logic ----------------
 void ShowMenu(void)
 {
+	killall_pqiv();
 	ShowImage("/tmp/menu.jpg");
 	LCDClearAndPrint("Select snack 1-6", "#:Back");
 }
@@ -592,7 +616,7 @@ void ShowMenu(void)
 void ShowSnackPage(int item)
 {
 	ShowImage(pqivCommands[item]);
-	
+
 	char msg[17];
 	sprintf(msg, "%s $%.2f", snackNames[item], snackPrices[item]);
 	LCDClearAndPrint(msg, "0:Select #:Back");
@@ -612,7 +636,7 @@ void ShowSnackPage(int item)
 			PlayEffectSound(SELECTSOUND);
 			// choose quantity here
 			LCDClearAndPrint("Enter qty 1-9", "#:Back 0:Stock");
-			
+
 			int qty = 0;
 			while (!idle_mode && !exit_program)
 			{
@@ -707,7 +731,7 @@ void ManageStock(int item)
 void ConfirmPurchase(int item, int qty)
 {
 	ShowImage("/tmp/payment.jpg");
-	
+
 	// FIXED: Use context structure with proper locking
 	pthread_mutex_lock(&contextLock);
 	// Add current item cost and qty to accumulated
@@ -756,7 +780,7 @@ void ConfirmPurchase(int item, int qty)
 					{
 						ShowImage("/tmp/qrcode.jpg");
 						LCDClearAndPrint("QR Code Shown", "0:Scanned #:Cancel");
-						
+
 						// Wait for user to press 0 to simulate scan or # to cancel
 						while (!idle_mode && !exit_program)
 						{
@@ -767,7 +791,7 @@ void ConfirmPurchase(int item, int qty)
 								resetIdleTimer();
 								PlayEffectSound(BTNSOUND);
 							}
-							
+
 							if (scan_key == '0') // Simulate scan complete
 							{
 								PlayEffectSound(SELECTSOUND);
@@ -797,11 +821,11 @@ void ConfirmPurchase(int item, int qty)
 					ShowImage("/tmp/dispense.gif");
 					stock[item] -= qty;
 					LCDClearAndPrint("Dispensing...", NULL);
-					
+
 					pthread_mutex_lock(&contextLock);
 					int finalQty = appContext.accumulatedQty;
 					pthread_mutex_unlock(&contextLock);
-					
+
 					StartStepperMotor(finalQty);
 					usleep(6000000);
 
